@@ -21,7 +21,7 @@ vi.mock("node:child_process", () => {
     return { execFile };
 });
 
-type SessionStartHandler = (event: unknown, ctx: TestContext) => Promise<void> | void;
+type ExtensionHandler = (event: unknown, ctx: TestContext) => Promise<void> | void;
 
 type TestContext = {
     hasUI: boolean;
@@ -65,15 +65,20 @@ async function writeConfig(config: Record<string, unknown>): Promise<void> {
     await writeFile(configPath, `${JSON.stringify(config, null, 4)}\n`, "utf8");
 }
 
-async function createExtensionRuntime(): Promise<{ sessionStart: SessionStartHandler }> {
+async function createExtensionRuntime(): Promise<{ sessionStart: ExtensionHandler; sessionShutdown: ExtensionHandler }> {
     const { default: systemThemeExtension } = await import("./index.js");
 
-    let sessionStartHandler: SessionStartHandler | undefined;
+    let sessionStartHandler: ExtensionHandler | undefined;
+    let sessionShutdownHandler: ExtensionHandler | undefined;
 
     const pi = {
-        on: (event: string, handler: SessionStartHandler) => {
+        on: (event: string, handler: ExtensionHandler) => {
             if (event === "session_start") {
                 sessionStartHandler = handler;
+            }
+
+            if (event === "session_shutdown") {
+                sessionShutdownHandler = handler;
             }
         },
         registerCommand: () => undefined,
@@ -85,8 +90,13 @@ async function createExtensionRuntime(): Promise<{ sessionStart: SessionStartHan
         throw new Error("session_start handler was not registered");
     }
 
+    if (!sessionShutdownHandler) {
+        throw new Error("session_shutdown handler was not registered");
+    }
+
     return {
         sessionStart: sessionStartHandler,
+        sessionShutdown: sessionShutdownHandler,
     };
 }
 
@@ -222,6 +232,59 @@ describe("pi-system-theme", () => {
         expect(execFileAsyncMock).toHaveBeenCalledTimes(1);
         expect(setThemeMock).toHaveBeenCalledWith("rose-pine");
         expect(notifyMock).not.toHaveBeenCalled();
+    });
+
+
+    it("does not access a stale ctx after shutdown interrupts appearance detection", async () => {
+        setPlatform("darwin");
+
+        let resolveDetection: ((value: { stdout: string }) => void) | undefined;
+        execFileAsyncMock.mockImplementation(async (file) => {
+            if (file !== "/usr/bin/defaults") {
+                throw new Error(`Unexpected command: ${file}`);
+            }
+
+            return new Promise<{ stdout: string }>((resolve) => {
+                resolveDetection = resolve;
+            });
+        });
+
+        const { sessionStart, sessionShutdown } = await createExtensionRuntime();
+
+        let stale = false;
+        const theme = { name: "light" };
+        const setThemeMock = vi.fn((nextTheme: string) => {
+            theme.name = nextTheme;
+            return { success: true };
+        });
+        const notifyMock = vi.fn();
+        const ctx = {
+            hasUI: true,
+            get ui() {
+                if (stale) {
+                    throw new Error("stale ctx ui was accessed");
+                }
+
+                return {
+                    theme,
+                    getAllThemes: () => ["dark", "light"].map((name) => ({ name })),
+                    setTheme: setThemeMock,
+                    notify: notifyMock,
+                };
+            },
+        } satisfies TestContext;
+
+        const startPromise = sessionStart({}, ctx);
+        while (!resolveDetection) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+
+        sessionShutdown({}, ctx);
+        stale = true;
+        resolveDetection({ stdout: "Dark\n" });
+
+        await expect(startPromise).resolves.toBeUndefined();
+        expect(setThemeMock).not.toHaveBeenCalled();
     });
 
     it("detects Linux appearance from GNOME color-scheme", async () => {

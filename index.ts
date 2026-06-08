@@ -349,14 +349,30 @@ function shouldAutoSync(ctx: ExtensionContext, config: Config): boolean {
 }
 
 export default function systemThemeExtension(pi: ExtensionAPI): void {
+    type SessionToken = { active: boolean };
+
     let activeConfig: Config = { ...DEFAULT_CONFIG };
     let intervalId: ReturnType<typeof setInterval> | null = null;
+    let activeSessionToken: SessionToken | null = null;
     let syncInProgress = false;
     let lastSetThemeError: string | null = null;
     let didWarnDefaultThemeFallback = false;
 
-    function maybeNotifyDefaultThemeFallback(ctx: ExtensionContext): void {
-        if (didWarnDefaultThemeFallback || !canManageThemes(ctx) || hasThemeOverrides(activeConfig)) {
+    function isActiveSession(token: SessionToken): boolean {
+        return token.active && activeSessionToken === token;
+    }
+
+    function clearPolling(): void {
+        if (!intervalId) {
+            return;
+        }
+
+        clearInterval(intervalId);
+        intervalId = null;
+    }
+
+    function maybeNotifyDefaultThemeFallback(ctx: ExtensionContext, token: SessionToken): void {
+        if (!isActiveSession(token) || didWarnDefaultThemeFallback || !canManageThemes(ctx) || hasThemeOverrides(activeConfig)) {
             return;
         }
 
@@ -374,8 +390,8 @@ export default function systemThemeExtension(pi: ExtensionAPI): void {
         );
     }
 
-    async function syncTheme(ctx: ExtensionContext): Promise<void> {
-        if (!shouldAutoSync(ctx, activeConfig) || syncInProgress) {
+    async function syncTheme(ctx: ExtensionContext, token: SessionToken): Promise<void> {
+        if (!isActiveSession(token) || !shouldAutoSync(ctx, activeConfig) || syncInProgress) {
             return;
         }
 
@@ -383,7 +399,7 @@ export default function systemThemeExtension(pi: ExtensionAPI): void {
 
         try {
             const appearance = await detectAppearance();
-            if (!appearance) {
+            if (!isActiveSession(token) || !appearance) {
                 return;
             }
 
@@ -409,18 +425,15 @@ export default function systemThemeExtension(pi: ExtensionAPI): void {
         }
     }
 
-    function restartPolling(ctx: ExtensionContext): void {
-        if (intervalId) {
-            clearInterval(intervalId);
-            intervalId = null;
-        }
+    function restartPolling(ctx: ExtensionContext, token: SessionToken): void {
+        clearPolling();
 
-        if (!shouldAutoSync(ctx, activeConfig)) {
+        if (!isActiveSession(token) || !shouldAutoSync(ctx, activeConfig)) {
             return;
         }
 
         intervalId = setInterval(() => {
-            void syncTheme(ctx);
+            void syncTheme(ctx, token);
         }, activeConfig.pollMs);
     }
 
@@ -501,9 +514,18 @@ export default function systemThemeExtension(pi: ExtensionAPI): void {
                         return;
                     }
 
-                    await syncTheme(ctx);
-                    restartPolling(ctx);
-                    maybeNotifyDefaultThemeFallback(ctx);
+                    const sessionToken = activeSessionToken;
+                    if (!sessionToken || !isActiveSession(sessionToken)) {
+                        return;
+                    }
+
+                    await syncTheme(ctx, sessionToken);
+                    if (!isActiveSession(sessionToken)) {
+                        return;
+                    }
+
+                    restartPolling(ctx, sessionToken);
+                    maybeNotifyDefaultThemeFallback(ctx, sessionToken);
                     return;
                 }
             }
@@ -511,27 +533,43 @@ export default function systemThemeExtension(pi: ExtensionAPI): void {
     });
 
     pi.on("session_start", async (_event, ctx) => {
+        if (activeSessionToken) {
+            activeSessionToken.active = false;
+        }
+        clearPolling();
+
+        const sessionToken: SessionToken = { active: true };
+        activeSessionToken = sessionToken;
+
         if (!isSupportedPlatform()) {
             return;
         }
 
         activeConfig = await loadConfig();
-
-        if (!shouldAutoSync(ctx, activeConfig)) {
-            maybeNotifyDefaultThemeFallback(ctx);
+        if (!isActiveSession(sessionToken)) {
             return;
         }
 
-        await syncTheme(ctx);
-        restartPolling(ctx);
+        if (!shouldAutoSync(ctx, activeConfig)) {
+            maybeNotifyDefaultThemeFallback(ctx, sessionToken);
+            return;
+        }
+
+        await syncTheme(ctx, sessionToken);
+        if (!isActiveSession(sessionToken)) {
+            return;
+        }
+
+        restartPolling(ctx, sessionToken);
     });
 
     pi.on("session_shutdown", () => {
-        if (!intervalId) {
-            return;
+        if (activeSessionToken) {
+            activeSessionToken.active = false;
+            activeSessionToken = null;
         }
 
-        clearInterval(intervalId);
-        intervalId = null;
+        syncInProgress = false;
+        clearPolling();
     });
 }
